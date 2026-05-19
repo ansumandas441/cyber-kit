@@ -1,0 +1,11 @@
+pipecat-ai[silero,local,rnnoise]
+mlx-audio
+mlx
+mlx-lm
+mlx-whisper
+mss
+Pillow
+numpy
+loguru
+soxr
+websockets
