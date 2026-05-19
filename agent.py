@@ -13,6 +13,10 @@ import sys
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -52,6 +56,14 @@ from services.memory import (
     delete_memory as mem_delete,
     load_memory_context,
 )
+from services.system_tools import (
+    list_directory,
+    read_file,
+    organize_folder,
+    get_browser_tabs,
+    get_running_processes,
+    get_system_info,
+)
 
 logger.remove(0)
 logger.add(sys.stderr, level="DEBUG")
@@ -77,7 +89,12 @@ You have a persistent memory system that survives across sessions. \
 When the user shares their name, preferences, role, ongoing projects, or any fact worth remembering, \
 use save_memory to store it. When the user references something from a past conversation or you need \
 context about them, use recall_memories to search. If the user says to forget something, use delete_memory. \
-Do not announce that you are saving a memory — just do it silently when appropriate."""
+Do not announce that you are saving a memory — just do it silently when appropriate.
+
+If the user speaks in Hindi or asks you to speak in Hindi or Hinglish, first call set_tts_language \
+with lang_code "hi" to switch the TTS to Hindi mode, then respond in Hindi using Devanagari script. \
+The TTS natively supports Hindi pronunciation. If the user switches back to English, call \
+set_tts_language with "en". Stay in the chosen language until the user switches."""
 
 
 def build_system_prompt() -> str:
@@ -176,6 +193,95 @@ delete_memory_tool = FunctionSchema(
     required=["name"],
 )
 
+set_tts_language_tool = FunctionSchema(
+    name="set_tts_language",
+    description="Switch the TTS voice language. Call with 'hi' when the user wants Hindi, 'en' for English. Supported: ar, da, de, el, en, es, fi, fr, he, hi, it, ja, ko, ms, nl, no, pl, pt, ru, sv, sw, tr, zh.",
+    properties={
+        "lang_code": {
+            "type": "string",
+            "description": "Language code, e.g. 'hi' for Hindi, 'en' for English",
+        },
+    },
+    required=["lang_code"],
+)
+
+clear_conversation_tool = FunctionSchema(
+    name="clear_conversation",
+    description="Clear the entire conversation history and start fresh. Use when the user says 'delete previous conversation', 'start fresh', 'clear history', 'forget everything we talked about', or 'new conversation'.",
+    properties={},
+    required=[],
+)
+
+list_directory_tool = FunctionSchema(
+    name="list_directory",
+    description="List the contents of a folder on the user's computer. Shows file names, types, sizes, and modification dates. Use when the user asks what's in a folder or wants to explore their files.",
+    properties={
+        "path": {
+            "type": "string",
+            "description": "Absolute path or ~ path to the directory, e.g. '~/Downloads' or '/Users/name/Documents'",
+        },
+        "show_hidden": {
+            "type": "boolean",
+            "description": "Whether to include hidden files (starting with .)",
+        },
+    },
+    required=["path"],
+)
+
+read_file_tool = FunctionSchema(
+    name="read_file",
+    description="Read the text contents of a file. Use when the user wants to know what's in a specific file.",
+    properties={
+        "path": {
+            "type": "string",
+            "description": "Absolute path or ~ path to the file",
+        },
+    },
+    required=["path"],
+)
+
+organize_folder_tool = FunctionSchema(
+    name="organize_folder",
+    description="Sort files in a folder into subfolders by type (Documents, Images, Videos, Audio, Code, Archives, etc). First call with dry_run=true to show a plan, then dry_run=false to execute.",
+    properties={
+        "path": {
+            "type": "string",
+            "description": "Path to the folder to organize",
+        },
+        "dry_run": {
+            "type": "boolean",
+            "description": "If true, only show what would be moved without doing it. Always do a dry run first.",
+        },
+    },
+    required=["path"],
+)
+
+get_browser_tabs_tool = FunctionSchema(
+    name="get_browser_tabs",
+    description="Get all open browser tabs across Safari, Chrome, and Arc. Returns tab titles, URLs, and which browser they're in. Use when the user asks about their open tabs.",
+    properties={},
+    required=[],
+)
+
+get_running_processes_tool = FunctionSchema(
+    name="get_running_processes",
+    description="List the top running processes sorted by CPU usage. Shows process name, CPU%, memory%, and memory size. Use when the user asks what's running on their computer.",
+    properties={
+        "top_n": {
+            "type": "integer",
+            "description": "Number of top processes to show (default 20)",
+        },
+    },
+    required=[],
+)
+
+get_system_info_tool = FunctionSchema(
+    name="get_system_info",
+    description="Get system information: battery level, memory usage, disk space, and uptime. Use when the user asks about their system status.",
+    properties={},
+    required=[],
+)
+
 tools = ToolsSchema(standard_tools=[
     web_search_tool,
     read_page_tool,
@@ -183,6 +289,14 @@ tools = ToolsSchema(standard_tools=[
     save_memory_tool,
     recall_memories_tool,
     delete_memory_tool,
+    set_tts_language_tool,
+    clear_conversation_tool,
+    list_directory_tool,
+    read_file_tool,
+    organize_folder_tool,
+    get_browser_tabs_tool,
+    get_running_processes_tool,
+    get_system_info_tool,
 ])
 
 
@@ -218,6 +332,42 @@ async def handle_recall_memories(params: FunctionCallParams):
 
 async def handle_delete_memory(params: FunctionCallParams):
     result = mem_delete(params.arguments["name"])
+    await params.result_callback(result)
+
+
+async def handle_list_directory(params: FunctionCallParams):
+    result = await list_directory(
+        params.arguments["path"],
+        params.arguments.get("show_hidden", False),
+    )
+    await params.result_callback(result)
+
+
+async def handle_read_file(params: FunctionCallParams):
+    result = await read_file(params.arguments["path"])
+    await params.result_callback(result)
+
+
+async def handle_organize_folder(params: FunctionCallParams):
+    result = await organize_folder(
+        params.arguments["path"],
+        params.arguments.get("dry_run", True),
+    )
+    await params.result_callback(result)
+
+
+async def handle_get_browser_tabs(params: FunctionCallParams):
+    result = await get_browser_tabs()
+    await params.result_callback(result)
+
+
+async def handle_get_running_processes(params: FunctionCallParams):
+    result = await get_running_processes(params.arguments.get("top_n", 20))
+    await params.result_callback(result)
+
+
+async def handle_get_system_info(params: FunctionCallParams):
+    result = await get_system_info()
     await params.result_callback(result)
 
 
@@ -324,8 +474,29 @@ async def main():
     llm.register_function("recall_memories", handle_recall_memories)
     llm.register_function("delete_memory", handle_delete_memory)
 
+    async def handle_set_tts_language(params: FunctionCallParams):
+        lang = params.arguments["lang_code"]
+        tts.set_language(lang)
+        await params.result_callback({"status": "ok", "language": lang})
+
+    llm.register_function("set_tts_language", handle_set_tts_language)
+
+    async def handle_clear_conversation(params: FunctionCallParams):
+        context.set_messages([])
+        logger.info("Conversation history cleared")
+        await params.result_callback({"status": "ok", "message": "Conversation cleared. Starting fresh."})
+
+    llm.register_function("clear_conversation", handle_clear_conversation)
+    llm.register_function("list_directory", handle_list_directory)
+    llm.register_function("read_file", handle_read_file)
+    llm.register_function("organize_folder", handle_organize_folder)
+    llm.register_function("get_browser_tabs", handle_get_browser_tabs)
+    llm.register_function("get_running_processes", handle_get_running_processes)
+    llm.register_function("get_system_info", handle_get_system_info)
+
     tts = ChatterboxTTSService(
-        model_id="mlx-community/Chatterbox-Turbo-TTS-fp16",
+        model_id="mlx-community/chatterbox-fp16",
+        lang_code="en",
     )
 
     screen_capture = ScreenCaptureProcessor(
@@ -355,6 +526,10 @@ async def main():
 
     context = LLMContext(tools=tools)
 
+    turn_analyzer = LocalSmartTurnAnalyzerV3(
+        params=SmartTurnParams(stop_secs=4.0),
+    )
+
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -362,9 +537,12 @@ async def main():
                 start=[
                     wake_strategy,
                     *default_user_turn_start_strategies(),
-                ]
+                ],
+                stop=[
+                    TurnAnalyzerUserTurnStopStrategy(turn_analyzer=turn_analyzer),
+                ],
             ),
-            vad_analyzer=SileroVADAnalyzer(),
+            vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.5)),
         ),
     )
 
@@ -406,8 +584,9 @@ async def main():
     logger.info(f"  Screen trigger: \"{SCREEN_TRIGGER}\"")
     logger.info(f"  STT: Whisper Large V3 Turbo (MLX)")
     logger.info(f"  LLM: Qwen3 8B (Ollama)")
-    logger.info(f"  TTS: Chatterbox Turbo (MLX)")
-    logger.info(f"  Tools: web_search, read_page, screenshot_page, memory (save/recall/delete)")
+    logger.info(f"  TTS: Chatterbox Multilingual (MLX) — 23 languages")
+    logger.info(f"  Tools: web (search/read/screenshot), memory (save/recall/delete),")
+    logger.info(f"         files (list/read/organize), system (tabs/processes/info)")
     logger.info(f"  Memories loaded: {mem_count}")
     logger.info("=" * 60)
     logger.info("Listening... say the wake phrase to start talking.")

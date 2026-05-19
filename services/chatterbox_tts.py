@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
@@ -29,7 +30,14 @@ class ChatterboxTTSSettings(TTSSettings):
 
 
 class ChatterboxTTSService(TTSService):
-    """Local TTS using Chatterbox Turbo via mlx-audio on Apple Silicon."""
+    """Local TTS using Chatterbox via mlx-audio on Apple Silicon.
+
+    Supports both the English-only Turbo model and the multilingual model.
+    Use set_language() to switch languages at runtime (multilingual model only).
+
+    The model is loaded and run on a dedicated worker thread to keep MLX GPU
+    streams on a single thread (MLX streams are thread-local).
+    """
 
     Settings = ChatterboxTTSSettings
     _settings: Settings
@@ -40,6 +48,7 @@ class ChatterboxTTSService(TTSService):
         model_id: str = "mlx-community/Chatterbox-Turbo-TTS-fp16",
         ref_audio: str | None = None,
         exaggeration: float = 0.5,
+        lang_code: str = "en",
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -62,14 +71,42 @@ class ChatterboxTTSService(TTSService):
         self._model_id = model_id
         self._ref_audio = ref_audio
         self._exaggeration = exaggeration
+        self._lang_code = lang_code
         self._model = None
+        self._model_lock = threading.Lock()
         self._resampler = create_stream_resampler()
+
+    def set_language(self, lang_code: str):
+        """Switch TTS language at runtime (e.g. 'hi' for Hindi, 'en' for English)."""
+        self._lang_code = lang_code
+        logger.info(f"TTS language set to: {lang_code}")
 
     def _ensure_model(self):
         if self._model is None:
-            logger.info(f"Loading Chatterbox model: {self._model_id}")
-            self._model = load_model(self._model_id)
-            logger.info("Chatterbox model loaded")
+            with self._model_lock:
+                if self._model is None:
+                    logger.info(f"Loading Chatterbox model: {self._model_id}")
+                    self._model = load_model(self._model_id)
+                    logger.info("Chatterbox model loaded")
+
+    def _synthesize_blocking(self, text: str, lang_code: str) -> list[np.ndarray]:
+        """Run synthesis on the calling thread. Model load + generate stay on
+        the same thread so MLX GPU streams are consistent."""
+        self._ensure_model()
+
+        generate_kwargs = {"text": text, "lang_code": lang_code}
+        if self._ref_audio:
+            generate_kwargs["audio_prompt_path"] = self._ref_audio
+
+        audio_chunks = []
+        for result in self._model.generate(**generate_kwargs):
+            if hasattr(result, "audio") and result.audio is not None:
+                audio_np = np.array(result.audio, dtype=np.float32)
+                if audio_np.ndim > 1:
+                    audio_np = audio_np.squeeze()
+                audio_chunks.append(audio_np)
+
+        return audio_chunks
 
     def can_generate_metrics(self) -> bool:
         return True
@@ -81,40 +118,17 @@ class ChatterboxTTSService(TTSService):
         try:
             await self.start_tts_usage_metrics(text)
 
-            self._ensure_model()
+            lang_code = self._lang_code
+            chunks = await asyncio.to_thread(self._synthesize_blocking, text, lang_code)
 
-            generate_kwargs = {"text": text}
-            if self._ref_audio:
-                generate_kwargs["audio_prompt_path"] = self._ref_audio
+            if not chunks:
+                yield ErrorFrame(error="Chatterbox produced no audio")
+                return
 
-            _sentinel = object()
-            queue: asyncio.Queue = asyncio.Queue()
-            loop = asyncio.get_running_loop()
+            await self.stop_ttfb_metrics()
 
-            def _synthesize():
-                try:
-                    for result in self._model.generate(**generate_kwargs):
-                        if hasattr(result, "audio") and result.audio is not None:
-                            audio_np = np.array(result.audio, dtype=np.float32)
-                            if audio_np.ndim > 1:
-                                audio_np = audio_np.squeeze()
-                            loop.call_soon_threadsafe(queue.put_nowait, audio_np)
-                finally:
-                    loop.call_soon_threadsafe(queue.put_nowait, _sentinel)
-
-            synth_task = asyncio.get_running_loop().run_in_executor(None, _synthesize)
-
-            first_chunk = True
-            while True:
-                item = await queue.get()
-                if item is _sentinel:
-                    break
-
-                if first_chunk:
-                    await self.stop_ttfb_metrics()
-                    first_chunk = False
-
-                samples = np.clip(item, -1.0, 1.0)
+            for audio_np in chunks:
+                samples = np.clip(audio_np, -1.0, 1.0)
                 audio_int16 = (samples * 32767).astype(np.int16).tobytes()
                 audio_data = await self._resampler.resample(
                     audio_int16, CHATTERBOX_SAMPLE_RATE, self.sample_rate
@@ -126,11 +140,6 @@ class ChatterboxTTSService(TTSService):
                     num_channels=1,
                     context_id=context_id,
                 )
-
-            await synth_task
-
-            if first_chunk:
-                yield ErrorFrame(error="Chatterbox produced no audio")
 
         except Exception as e:
             logger.error(f"Chatterbox TTS error: {e}")
