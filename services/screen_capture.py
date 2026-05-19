@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import time
 
@@ -14,6 +15,19 @@ except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error("Install mss: pip install mss")
     raise Exception(f"Missing module: {e}")
+
+
+def _grab_screen_jpeg_b64() -> str:
+    """Capture the screen and return a base64-encoded JPEG string."""
+    with mss.mss() as sct:
+        monitor = sct.monitors[1]
+        screenshot = sct.grab(monitor)
+        img = Image.frombytes("RGB", screenshot.size, screenshot.rgb)
+
+    img.thumbnail((1024, 768), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
 class ScreenCaptureProcessor(FrameProcessor):

@@ -1,10 +1,10 @@
 """
 Seamless Voice Agent
 - STT:  Whisper Large V3 Turbo (MLX, local)
-- LLM:  Qwen3 8B via Ollama (local)
-- TTS:  Chatterbox Turbo (MLX, local)
+- LLM:  Qwen3.5 9B via Ollama (local, vision + tools + thinking)
+- TTS:  Chatterbox Multilingual (MLX, local)
 - Wake: Trigger phrase activation
-- Vision: On-demand screen capture via Moondream
+- Vision: Native via Qwen3.5 (no separate vision model needed)
 """
 
 import asyncio
@@ -427,12 +427,23 @@ class ConversationModeProcessor(FrameProcessor):
 
 
 class ScreenTriggerProcessor(FrameProcessor):
-    """Watches transcriptions for screen-capture trigger phrases."""
+    """Watches transcriptions for screen-capture trigger phrases.
 
-    def __init__(self, screen_capture: ScreenCaptureProcessor, trigger: str, **kwargs):
+    Captures the screen and injects it as an image message into the LLM
+    context so Qwen3.5's native vision can analyze it directly.
+    """
+
+    def __init__(
+        self,
+        screen_capture: ScreenCaptureProcessor,
+        trigger: str,
+        context: LLMContext | None = None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self._screen_capture = screen_capture
         self._trigger = trigger.lower()
+        self._context = context
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -440,9 +451,27 @@ class ScreenTriggerProcessor(FrameProcessor):
         if isinstance(frame, TranscriptionFrame):
             if self._trigger in frame.text.lower():
                 logger.info("Screen capture triggered by voice command")
-                await self._screen_capture.trigger_capture()
+                asyncio.create_task(self._capture_and_inject(frame.text))
 
         await self.push_frame(frame, direction)
+
+    async def _capture_and_inject(self, user_text: str):
+        """Capture screen, inject image directly into LLM context for vision."""
+        from services.screen_capture import _grab_screen_jpeg_b64
+
+        try:
+            b64_image = await asyncio.to_thread(_grab_screen_jpeg_b64)
+            logger.info("Screen captured, injecting into LLM context")
+
+            if self._context:
+                image_msg = LLMContext.create_image_url_message(
+                    url=f"data:image/jpeg;base64,{b64_image}",
+                    text=user_text,
+                )
+                self._context.add_message(image_msg)
+                await self.push_frame(LLMRunFrame(), FrameDirection.DOWNSTREAM)
+        except Exception as e:
+            logger.error(f"Screen capture failed: {e}")
 
 
 async def main():
@@ -463,7 +492,7 @@ async def main():
 
     llm = OLLamaLLMService(
         settings=OLLamaLLMService.Settings(
-            model="qwen3:8b",
+            model="qwen3.5:9b",
             system_instruction=system_prompt,
         ),
     )
@@ -499,6 +528,8 @@ async def main():
         lang_code="en",
     )
 
+    context = LLMContext(tools=tools)
+
     screen_capture = ScreenCaptureProcessor(
         capture_interval=3.0,
         prompt="Describe what you see on this screen capture. Be concise.",
@@ -507,6 +538,7 @@ async def main():
     screen_trigger = ScreenTriggerProcessor(
         screen_capture=screen_capture,
         trigger=SCREEN_TRIGGER,
+        context=context,
     )
 
     wake_strategy = WakePhraseUserTurnStartStrategy(
@@ -523,8 +555,6 @@ async def main():
     async def on_wake_phrase_detected(strategy, phrase):
         if phrase == CONVERSATION_PHRASE:
             conversation_mode.enter_conversation_mode()
-
-    context = LLMContext(tools=tools)
 
     turn_analyzer = LocalSmartTurnAnalyzerV3(
         params=SmartTurnParams(stop_secs=4.0),
@@ -583,7 +613,7 @@ async def main():
     logger.info(f"  Exit conversation: \"{EXIT_CONVERSATION_PHRASE}\"")
     logger.info(f"  Screen trigger: \"{SCREEN_TRIGGER}\"")
     logger.info(f"  STT: Whisper Large V3 Turbo (MLX)")
-    logger.info(f"  LLM: Qwen3 8B (Ollama)")
+    logger.info(f"  LLM: Qwen3.5 9B (Ollama) — vision + tools + thinking")
     logger.info(f"  TTS: Chatterbox Multilingual (MLX) — 23 languages")
     logger.info(f"  Tools: web (search/read/screenshot), memory (save/recall/delete),")
     logger.info(f"         files (list/read/organize), system (tabs/processes/info)")

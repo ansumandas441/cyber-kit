@@ -29,7 +29,7 @@ USER_AGENT = (
 )
 HEADERS = {"User-Agent": USER_AGENT}
 
-VISION_MODEL = "moondream"
+VISION_MODEL = "qwen3.5:9b"
 OLLAMA_BASE = "http://localhost:11434"
 
 
